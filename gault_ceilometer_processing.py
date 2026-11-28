@@ -26,14 +26,16 @@ from netCDF4 import Dataset
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-BASE_DIR = Path(r"C:\Users\lmarti96\Documents\MATLAB\ceil_summer_2024")
-DIR_SAVE = Path(r"C:\Users\lmarti96\Documents\MATLAB")
+BASE_DIR = Path("/Volumes/Luke Martin's Hard Drive/gault_ceilometer_data/")
+DIR_SAVE = '.'
 STEP = np.timedelta64(8, "m")
 # Optional: path to the AERI output (all_8_minute.nc). If given, the ceilometer uses exactly
 # the same time grid, which guarantees the bins line up.
 AERI_FILE = None
 HEIGHT_VARS = ["height1", "height2", "height3", "height4"]
 
+CLOUDY_THRESHOLD = 1
+CLEAR_THRESHOLD = 0
 
 # ----------------------------------------------------------------------------
 # Reading
@@ -164,7 +166,13 @@ def process(base_dir=BASE_DIR, step=STEP, grid=None) -> xr.Dataset:
             data[h] = sum_h[h] / n_cloudy[h]                  # mean over cloudy samples; NaN if none
         cloud_fraction = n_cloudy["height1"] / n_valid_h1      # NaN where no valid samples
     # 1 if any valid sample in the bin had a cloud, 0 if valid samples but none cloudy, NaN if no valid data
-    cloud = np.where(n_valid_h1 > 0, (n_cloudy["height1"] > 0).astype(float), np.nan)
+    # cloud = np.where(n_valid_h1 > 0, (n_cloudy["height1"] > 0).astype(float), np.nan)
+    # Shifted for cloud classification so that only purely cloudy and purely clear cloud fractions are used
+    cloud = np.select(
+        [cloud_fraction >= CLOUDY_THRESHOLD, cloud_fraction <= CLEAR_THRESHOLD],
+        [1.0, 0.0],
+        default=np.nan,
+    )
 
     ds = xr.Dataset(
         {
@@ -198,8 +206,10 @@ def to_legacy_dataframe(ds: xr.Dataset) -> pd.DataFrame:
 def main():
     grid = xr.open_dataset(AERI_FILE)["time"].values if AERI_FILE else None
     ds = process(grid=grid)
-    DIR_SAVE.mkdir(parents=True, exist_ok=True)
-    ds.to_netcdf(DIR_SAVE / "Ceilometer.nc")
+    DIR_SAVE = '.'
+    #ds.to_netcdf(DIR_SAVE / "Ceilometer.nc")
+    ds.to_netcdf("gault_ceilometer.nc")
+
     # to_legacy_dataframe(ds).to_csv(DIR_SAVE / "Ceilometer.csv", na_rep="NaN")
     if ds.attrs["failed_files"]:
         warnings.warn("Some files failed; see ds.attrs['failed_files'].")

@@ -24,13 +24,14 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import xarray as xr
+import re
 
-from aeri_utils import read_ceilometer_cbh
+# from aeri_utils import read_ceilometer_cbh
 
 # ----------------------------------------------------------------------------
 # Settings
 # ----------------------------------------------------------------------------
-UQAM_DIR = Path("/Users/lukemartin/Documents/UQAM Ceilometer Data/2024_08/raw")
+UQAM_DIR = Path("/Volumes/Luke Martin's Hard Drive/uqam_ceilometer_data/")
 DIR_SAVE = Path(".")
 STEP = np.timedelta64(8, "m")
 # A bin is treated as obscured (cbh and cloud -> NaN) if MORE than this fraction of its samples
@@ -38,7 +39,8 @@ STEP = np.timedelta64(8, "m")
 OBSCURED_THRESHOLD = 0.1
 # Optional: path to the AERI output (all_8_minute.nc) to use exactly its time grid.
 AERI_FILE = None
-
+CLOUDY_THRESHOLD = 1
+CLEAR_THRESHOLD = 0
 
 # ----------------------------------------------------------------------------
 # Reading
@@ -63,6 +65,74 @@ def load_raw(paths) -> tuple[pd.DataFrame, list]:
     df = df.reset_index().drop_duplicates().set_index("time").sort_index()
     return df, failed
 
+# ----------------------------------------------------------------------------
+# UQAM ceilometer (SkyVUE PRO / CS135 CS-messages)
+# ----------------------------------------------------------------------------
+_TS_PAT = re.compile(r"^(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) UTC$")
+_HDR_PAT = re.compile(r"^CS.\d{6}$")
+
+def read_ceilometer_cbh(filename, no_cloud_as_nan=False) -> pd.DataFrame:
+    """First cloud base height from CS135 CS-messages.
+
+    Returns a DataFrame indexed by UTC time with columns
+      cbh      : lowest cloud base height in metres, or -1 if no cloud base
+                 detected (NaN instead if no_cloud_as_nan=True)
+      obscured : True if status 5 (full obscuration, no cloud base)
+      precip   : True if the instrument's precipitation flag is set
+    """
+    with open(filename, "r", errors="replace") as fh:
+        text = fh.read()
+    lines = [re.sub(r"[\x01-\x04\r]", "", ln) for ln in re.split(r"\r\n|\r|\n", text)]
+
+    times, cbh, obscured, precip = [], [], [], []
+    last_t = pd.NaT
+
+    for i in range(len(lines) - 1):
+        ln = lines[i].strip()
+
+        # logger timestamp line
+        m = _TS_PAT.match(ln)
+        if m:
+            last_t = pd.Timestamp(m.group(1), tz="UTC")
+            continue
+
+        # message header, e.g. CS0014006
+        if not _HDR_PAT.match(ln):
+            continue
+
+        # detection line: status+W/A, tr, h1, h2, h3, h4, flags
+        f = lines[i + 1].split()
+        if len(f) != 7:
+            continue
+
+        status = f[0][0]
+        try:
+            flag_word1 = int(f[6][:4], 16)      # most significant alarm word
+        except ValueError:
+            continue
+
+        if status in "1234" and "/" not in f[2]:
+            try:
+                h = float(f[2])
+            except ValueError:
+                h = np.nan
+            if not flag_word1 & 0x8000:         # bit set = metres, clear = feet
+                h *= 0.3048
+        else:
+            h = -1.0                             # status 0, 5, 6 or '/' -> no cloud base
+
+        times.append(last_t)
+        cbh.append(h)
+        obscured.append(status == "5")
+        precip.append(bool(flag_word1 & 0x4000))  # bit 0x4000 = precipitation
+
+    df = pd.DataFrame(
+        {"cbh": cbh, "obscured": obscured, "precip": precip},
+        index=pd.DatetimeIndex(pd.to_datetime(times, utc=True), name="time"),
+    )
+    if no_cloud_as_nan:
+        df.loc[df["cbh"] == -1, "cbh"] = np.nan
+    return df
 
 # ----------------------------------------------------------------------------
 # Binning
@@ -110,6 +180,13 @@ def bin_clouds(df: pd.DataFrame, step=STEP, grid=None,
     mostly_obscured = obscured_frac > obscured_threshold
 
     cbh_out = np.where(mostly_obscured, np.nan, cbh_mean)
+    cloud = np.select(
+        [cloud_fraction >= CLOUDY_THRESHOLD, cloud_fraction <= CLEAR_THRESHOLD],
+        [1.0, 0.0],
+        default=np.nan,
+)
+
+
     cloud = np.where((n > 0) & ~mostly_obscured, (n_cloudy > 0).astype(float), np.nan)
 
     return xr.Dataset(
@@ -148,7 +225,7 @@ def main(uqam_dir=None, aeri_file=None, dir_save=None, tag=None):
                                "a detected cloud base; bins with obscured fraction above "
                                f"{OBSCURED_THRESHOLD} are NaN in cbh and cloud.")
     dir_save.mkdir(parents=True, exist_ok=True)
-    ds.to_netcdf(dir_save / (f"UQAM_Clouds_{tag}.nc" if tag else "UQAM_Clouds.nc"))
+    ds.to_netcdf(dir_save / (f"uqam_ceilometer_{tag}.nc" if tag else "uqam_ceilometer.nc"))
     return ds
 
 

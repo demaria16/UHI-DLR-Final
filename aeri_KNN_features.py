@@ -171,7 +171,7 @@ def drop_missing(features: pd.DataFrame) -> pd.DataFrame:
 # ----------------------------------------------------------------------------
 # Main
 # ----------------------------------------------------------------------------
-def main(aeri_file=None, dir_save=None, tag=None):
+def main(aeri_file=None, dir_save=None, tag=None, write_csv=False):
     """Run the whole step. Arguments override AERI_FILE / DIR_SAVE (used by run_pipeline.py).
 
     tag (e.g. a site name) is added to the output names: Feature Table <tag>.csv, Feature Time <tag>.csv,
@@ -200,9 +200,9 @@ def main(aeri_file=None, dir_save=None, tag=None):
     features = compute_features(r, wn, times)
     kept = drop_missing(features)
     print(f"{len(features)} bins, {len(kept)} kept, {len(features) - len(kept)} removed")
-
-    kept.to_csv(dir_save / f"Feature Table{sfx}.csv", index=False)
-    kept.index.to_series(name="Time").to_csv(dir_save / f"Feature Time{sfx}.csv", index=False)
+    if write_csv:
+        kept.to_csv(dir_save / f"Feature Table{sfx}.csv", index=False)
+        kept.index.to_series(name="Time").to_csv(dir_save / f"Feature Time{sfx}.csv", index=False)
     xr.Dataset({"features": (("time", "feature"), kept.to_numpy())},
                coords={"time": kept.index.to_numpy(), "feature": list(kept.columns)}
                ).to_netcdf(dir_save / f"Features{usfx}.nc")

@@ -21,6 +21,11 @@ plot_met_slopes(...)
 
 METHOD (the methodological decisions, in one place)
 ---------------------------------------------------
+UPDATE: the default fit is now York's exact solution (Wehr & Saleska 2017)
+instead of scipy ODR (fit_method="odr" still available), files are read in
+contiguous row blocks, scale_errors defaults to False, and slope_ylim /
+gof_ylim mask values in plot_met_slopes. Items 4-6 below describe the same
+weighted orthogonal least-squares problem.
 1. Time bins.  AERI 8-minute data are averaged into HOURLY bins that follow
    the met-file convention: bins are labelled by their LEFT edge and are
    CLOSED ON THE RIGHT, i.e. the bin labelled T covers (T, T+1h]. A sample at
@@ -98,6 +103,17 @@ with warnings.catch_warnings():
     warnings.simplefilter("ignore")
     from scipy import odr  # noqa: E402  (deprecated in new SciPy, still fine)
 
+try:                       # brightness temperature (your aeri_utils.py)
+    from aeri_utils import brightness_temp_uncertainty, inverse_planck
+except ImportError:        # only needed if brightness_temp=True
+    inverse_planck = brightness_temp_uncertainty = None
+
+try:                       # difference of two raw files (aeri_pairs.py)
+    from aeri_pairs import AeriPair
+except ImportError:
+    class AeriPair:        # placeholder when aeri_pairs.py is missing
+        pass
+
 # --------------------------------------------------------------------------- #
 # Constants
 # --------------------------------------------------------------------------- #
@@ -116,6 +132,26 @@ SKY_COLORS = {"all": "k", "clear": "tab:blue", "cloudy": "tab:orange",
               "mismatch": "tab:red"}
 
 
+def _as_float_list(x):
+    """Coerce ex_wn to a list of floats. Accepts None, a single number, a
+    numeric string ("667"), or a list/array of any of these."""
+    if x is None:
+        return []
+    if isinstance(x, (str, bytes, int, float, np.number)):
+        x = [x]
+    try:
+        return [float(v) for v in x]
+    except (TypeError, ValueError):
+        raise ValueError(f"ex_wn must be numbers (cm^-1), got {x!r}")
+
+
+def met_unit_label(met_var, kelvin=False):
+    """Axis-label unit of a met variable (MeanTemp is K when kelvin=True)."""
+    if kelvin and met_var == "MeanTemp":
+        return "K"
+    return MET_UNITS.get(met_var, "")
+
+
 class UnsupportedMetVarError(ValueError):
     """Raised for met variables that cannot be regressed linearly."""
 
@@ -125,13 +161,50 @@ class UnsupportedMetVarError(ValueError):
 # --------------------------------------------------------------------------- #
 def _as_list(x):
     """Accept a single path/string or an iterable; always return a list."""
-    if isinstance(x, (str, bytes)) or hasattr(x, "__fspath__"):
+    if isinstance(x, (str, bytes, AeriPair)) or hasattr(x, "__fspath__"):
         return [x]
     return list(x)
 
 
+def _load_od_mask(od_id, nwn):
+    """Wavenumber screening mask from `od_id` (True/1 = keep, False/0 = drop).
+
+    od_id : path to a CSV, or an array/list/Series. It holds one value per
+    wavenumber of the AERI files' FULL wavenumber axis (same order), as a
+    single column or a single row, as True/False or 1/0. One header cell is
+    tolerated (detected because it makes the length nwn + 1). The mask is applied before any
+    wavenumber cropping (wnum_range).
+    """
+    if isinstance(od_id, (str, bytes)) or hasattr(od_id, "__fspath__"):
+        raw = pd.read_csv(od_id, header=None)
+        if min(raw.shape) != 1:
+            raise ValueError(
+                f"od_id CSV must be a single column or row (got shape "
+                f"{raw.shape}); expected one True/False or 1/0 per wavenumber")
+        vals = raw.to_numpy().ravel()
+    else:
+        vals = np.asarray(od_id).ravel()
+    lut = {"true": True, "false": False, "t": True, "f": False,
+           "1": True, "0": False, "1.0": True, "0.0": False}
+    if vals.dtype == bool:
+        ok = vals
+    else:
+        mapped = pd.Series(vals).astype(str).str.strip().str.lower().map(lut)
+        if len(mapped) == nwn + 1:                   # one extra cell = header
+            mapped = mapped.iloc[1:]
+        if mapped.isna().any():
+            raise ValueError("od_id contains entries that are not "
+                             "True/False or 1/0")
+        ok = mapped.to_numpy(dtype=bool)
+    if ok.size != nwn:
+        raise ValueError(f"od_id has {ok.size} values but the AERI files "
+                         f"have {nwn} wavenumbers")
+    return ok
+
+
 def _check_inputs(met_var, quantity, skies, gof_metric, pool,
-                  single_sample_std, min_points):
+                  single_sample_std, min_points, brightness_temp=False,
+                  has_pairs=False):
     # WindDir is circular -> linear regression is meaningless across 0/360.
     if met_var in UNSUPPORTED_MET_VARS:
         raise UnsupportedMetVarError(
@@ -142,7 +215,7 @@ def _check_inputs(met_var, quantity, skies, gof_metric, pool,
     for s in skies:
         if s not in VALID_SKIES:
             raise ValueError(f"sky '{s}' not in {VALID_SKIES}")
-    if quantity == "radiance" and "mismatch" in skies:
+    if quantity == "radiance" and "mismatch" in skies and not has_pairs:
         raise ValueError("sky 'mismatch' only exists for difference files "
                          "(it compares the two instruments' cloud classes); "
                          "it is not available for plain radiance.")
@@ -154,9 +227,19 @@ def _check_inputs(met_var, quantity, skies, gof_metric, pool,
         raise ValueError(f"single_sample_std must be one of {VALID_SINGLE}")
     if min_points < 3:
         raise ValueError("min_points must be >= 3 (2 free parameters)")
+    if brightness_temp:
+        if quantity != "radiance" and not has_pairs:
+            raise ValueError(
+                "brightness_temp needs quantity='radiance' or AeriPair "
+                "inputs (two raw files): a brightness "
+                "temperature DIFFERENCE cannot be computed from a radiance "
+                "difference alone (it also needs the reference radiance).")
+        if inverse_planck is None:
+            raise ImportError("brightness_temp needs aeri_utils.py "
+                              "(inverse_planck) in the same folder")
 
 
-def _load_met(met_paths, met_var, site, offset_hours):
+def _load_met(met_paths, met_var, site, offset_hours, kelvin=False):
     """Load the hourly met variable and its uncertainty.
 
     One file : x = binned_mean,  sigma_x = alpha.
@@ -184,8 +267,10 @@ def _load_met(met_paths, met_var, site, offset_hours):
             # Left-edge hourly labels; optional shift if not in UTC.
             t = pd.DatetimeIndex(sub["time"].values) + pd.Timedelta(
                 hours=offset_hours)
-            xs.append(pd.Series(sub["binned_mean"].values.astype(float),
-                                index=t))
+            vals = sub["binned_mean"].values.astype(float)
+            if kelvin and met_var == "MeanTemp":
+                vals = vals + 273.15       # degC -> K (a 2-file difference
+            xs.append(pd.Series(vals, index=t))   # is unaffected by the shift)
             als.append(pd.Series(sub["alpha"].values.astype(float), index=t))
     if len(xs) == 1:
         x, sx = xs[0], als[0]
@@ -204,6 +289,8 @@ def _load_met(met_paths, met_var, site, offset_hours):
 def _prepare_file(stack, path, quantity, skies, met, months):
     """Open one AERI file lazily and precompute everything that does not
     depend on wavenumber: hour mapping, sky masks, sparse binning matrix."""
+    if isinstance(path, AeriPair):
+        return _prepare_pair_file(stack, path, skies, met, months)
     met_index, met_x, met_sx, met_valid = met
     ds = stack.enter_context(xr.open_dataset(path))
     yvar = "radiance_difference" if quantity == "difference" else "radiance"
@@ -263,9 +350,38 @@ def _prepare_file(stack, path, quantity, skies, met, months):
                 sx=met_sx[hours], wn=ds["wavenumber"].values, path=str(path))
 
 
+def _prepare_pair_file(stack, spec, skies, met, months):
+    """Like _prepare_file, for an AeriPair (difference of two raw files):
+    hour mapping, sky masks and binning matrix; data are read later."""
+    met_index, met_x, met_sx, met_valid = met
+    pr = spec.open(stack)
+    time = pd.DatetimeIndex(pr.t)
+    label = time.ceil("1h") - pd.Timedelta("1h")      # right-closed hours
+    ok = ~label.isna()
+    pos = np.full(len(time), -1, dtype=np.int64)
+    pos[ok] = met_index.get_indexer(label[ok])
+    keep = pos >= 0
+    keep[keep] = met_valid[pos[keep]]
+    if months is not None:
+        keep &= np.asarray(label.month.isin(months))
+    keep_idx = np.where(keep)[0]
+    if keep_idx.size == 0:
+        raise ValueError(f"No AERI/met overlap in {spec}")
+    hours, inv = np.unique(pos[keep_idx], return_inverse=True)
+    nk, nh = keep_idx.size, hours.size
+    M = sparse.csr_matrix((np.ones(nk), (inv, np.arange(nk))), shape=(nh, nk))
+    masks = {sky: pr.sky_mask(sky)[keep_idx] for sky in skies}
+    return dict(ds=None, pair=pr, yvar=None, keep_idx=keep_idx, inv=inv, M=M,
+                masks=masks, slices={None: list(skies)}, x=met_x[hours],
+                sx=met_sx[hours], wn=pr.wn, path=str(spec))
+
+
 def _load_chunk(f, slice_name, sl):
     """Load (samples x wavenumbers) radiance and noise for one chunk, only
     for the kept samples. Peak memory ~ 2 x n_samples x chunk x 8 bytes."""
+    if f.get("pair") is not None:        # difference of two raw files
+        d, s = f["pair"].load_idx(f["keep_idx"], sl, f.get("bt", False))
+        return [d, s]
     out = []
     for name in (f["yvar"], "noise_uncertainty"):
         da = f["ds"][name]
@@ -348,22 +464,149 @@ def _fit_odr(x, sx, y, sy, scale_errors):
 # --------------------------------------------------------------------------- #
 # Core driver (shared by both public functions)
 # --------------------------------------------------------------------------- #
+def _york_fit(x, sx, Y, SY, scale_errors, maxit=200, tol=1e-12, kw=None):
+    """York et al. straight-line fit, vectorised over wavenumbers.
+
+    Implements the corrected algorithm of Wehr & Saleska (2017, Biogeosciences
+    14, 17-29; corrigendum 2017) for INDEPENDENT x and y errors (r = 0).
+    x, sx : (N,) hourly met values and their standard deviations (alpha)
+    Y, SY : (N, C) hourly y values / standard deviations, NaN = missing
+    (missing points get zero weight, so every column can have its own gaps).
+    Returns slope, slope_err, intercept, chi2_r, rmse (arrays of length C;
+    NaN where a column has too few points or does not converge).
+    """
+    with np.errstate(all="ignore"):
+        ok = np.isfinite(Y) & np.isfinite(SY) & (SY > 0)
+        wy = np.where(ok, 1.0 / np.where(ok, SY, 1.0) ** 2, 0.0)   # omega_Y
+        Y0 = np.where(ok, Y, 0.0)
+        wx = (1.0 / sx ** 2)[:, None]                              # omega_X
+        if kw is not None:        # per-point weight factor (equal_years):
+            wx = wx * kw          # scales omega_X and omega_Y together
+            wy = wy * kw
+        X = x[:, None]
+        N = ok.sum(0)
+        # Starting slope: weighted ordinary least squares of y on x.
+        sw = wy.sum(0)
+        xb, yb = (wy * X).sum(0) / sw, (wy * Y0).sum(0) / sw
+        b = (wy * (X - xb) * (Y0 - yb)).sum(0) / (wy * (X - xb) ** 2).sum(0)
+        conv = ~np.isfinite(b)
+        for _ in range(maxit):
+            den = wx + b * b * wy
+            W = wx * wy / den                    # W_i (no correlation term)
+            sW = W.sum(0)
+            Xb, Yb = (W * X).sum(0) / sW, (W * Y0).sum(0) / sW
+            U, V = X - Xb, Y0 - Yb
+            beta = (wx * U + b * wy * V) / den   # W*(U/wy + b*V/wx)
+            bn = (W * beta * V).sum(0) / (W * beta * U).sum(0)
+            conv = ~np.isfinite(bn) | (np.abs(bn - b) <= tol * np.abs(bn))
+            b = bn
+            if conv.all():
+                break
+        # Final quantities with the converged slope.
+        den = wx + b * b * wy
+        W = wx * wy / den
+        sW = W.sum(0)
+        Xb, Yb = (W * X).sum(0) / sW, (W * Y0).sum(0) / sW
+        a = Yb - b * Xb
+        U, V = X - Xb, Y0 - Yb
+        beta = (wx * U + b * wy * V) / den
+        xa = Xb + beta                                   # adjusted x_i
+        xab = (W * xa).sum(0) / sW
+        sb = np.sqrt(1.0 / (W * (xa - xab) ** 2).sum(0))   # sigma_b
+        res = Y0 - b * X - a
+        chi = (W * res ** 2).sum(0) / (N - 2)             # reduced chi-square
+        rmse = np.sqrt((np.where(ok, res, 0.0) ** 2).sum(0) / N)
+        if scale_errors:                                  # optional scaling
+            sb = sb * np.sqrt(chi)
+        bad = ~conv | ~np.isfinite(b) | (N < 3)
+        out = [b, sb, a, chi, rmse]
+        for arr in out:
+            arr[bad] = np.nan
+    return tuple(out)
+
+
+def _make_row_blocks(keep_idx, inv, block_hours=48, max_waste=3.0):
+    """Blocks of whole hours made of nearby rows of the file.
+
+    Returns (i0, i1, h0, h1): kept samples i0:i1 belong to the compact hours
+    h0:h1. A block is closed early if reading its span of rows would waste
+    more than `max_waste` times the rows actually needed (gaps in the data).
+    """
+    nk = len(inv)
+    hb = np.flatnonzero(np.diff(inv)) + 1
+    starts, ends = np.concatenate([[0], hb]), np.concatenate([hb, [nk]])
+    blocks, i = [], 0
+    while i < len(starts):
+        j = i + 1
+        while j < len(starts) and (j - i) < block_hours:
+            span = keep_idx[ends[j] - 1] - keep_idx[starts[i]] + 1
+            if span > max_waste * (ends[j] - starts[i]) + 200:
+                break
+            j += 1
+        blocks.append((int(starts[i]), int(ends[j - 1]),
+                       int(inv[starts[i]]), int(inv[ends[j - 1] - 1]) + 1))
+        i = j
+    return blocks
+
+
+def _read_rows(f, slice_name, i0, i1, c_lo, c_hi, csel, wcols):
+    """Rows i0:i1 of the kept samples, wavenumber columns csel (relative to
+    c_lo). One contiguous read of the covering span of rows."""
+    rows = f["keep_idx"][i0:i1]
+    if f.get("pair") is not None:            # difference of two raw files
+        d, s = f["pair"].load_idx(rows, slice(c_lo, c_hi), f.get("bt", False))
+        return d[:, csel], s[:, csel]
+    a, b = int(rows[0]), int(rows[-1]) + 1
+    out = []
+    for name in (f["yvar"], "noise_uncertainty"):
+        da = f["ds"][name]
+        if slice_name is not None:
+            da = da.sel(cloud_type=slice_name)
+        arr = da.transpose("time", "wavenumber").isel(
+            time=slice(a, b), wavenumber=slice(c_lo, c_hi)).values
+        out.append(np.asarray(arr, dtype=float)[np.ix_(rows - a, csel)])
+    d, s = out
+    if f.get("bt"):                          # raw radiance -> brightness temp
+        s = brightness_temp_uncertainty(wcols, d, s)   # uses the raw radiance
+        d = inverse_planck(wcols, d)
+    return d, s
+
+
 def _run(aeri_paths, met_paths, met_var, quantity, skies, gof_metric, pool,
          scale_errors, min_points, min_samples_per_hour, single_sample_std,
          wnum_range, months, met_time_offset_hours, site, chunk, ex_wn,
-         verbose):
+         verbose, od_id=None, brightness_temp=False, met_kelvin=False,
+         fit_method="york", pool_weighting="hours"):
+    """Core driver. Stage A streams each file in ROW BLOCKS (whole hours,
+    contiguous rows, all wavenumbers) and stores the hourly mean / sigma_y as
+    float32 arrays (hours x wavenumbers); stage B fits `chunk` wavenumbers at
+    a time. Skies sharing a cloud_type slice are handled in one pass, and only
+    one slice's arrays are held in memory at once."""
     aeri_paths = _as_list(aeri_paths)
     skies = _as_list(skies)
+    n_pairs = sum(isinstance(p, AeriPair) for p in aeri_paths)
+    has_pairs = n_pairs > 0
+    if has_pairs and n_pairs != len(aeri_paths):
+        raise ValueError("Do not mix AeriPair and plain files in one call")
     _check_inputs(met_var, quantity, skies, gof_metric, pool,
-                  single_sample_std, min_points)
+                  single_sample_std, min_points, brightness_temp, has_pairs)
+    if fit_method not in ("york", "odr"):
+        raise ValueError('fit_method must be "york" or "odr"')
+    if pool_weighting not in ("hours", "equal_years"):
+        raise ValueError('pool_weighting must be "hours" or "equal_years"')
     if months is not None:
         months = (months,) if np.isscalar(months) else tuple(months)
 
-    met = _load_met(met_paths, met_var, site, met_time_offset_hours)
+    met = _load_met(met_paths, met_var, site, met_time_offset_hours,
+                    met_kelvin)
 
     with ExitStack() as stack:                      # closes all files at end
         files = [_prepare_file(stack, p, quantity, skies, met, months)
                  for p in aeri_paths]
+        for f in files:
+            f["bt"] = brightness_temp and f.get("pair") is None
+            if f.get("pair") is not None:
+                f["bt"] = brightness_temp
         wn = files[0]["wn"]
         for f in files[1:]:
             if len(f["wn"]) != len(wn) or not np.allclose(f["wn"], wn):
@@ -377,12 +620,29 @@ def _run(aeri_paths, met_paths, met_var, quantity, skies, gof_metric, pool,
                                 & (wn <= wnum_range[1]))[0]
             if cols_all.size == 0:
                 raise ValueError(f"No wavenumbers within {wnum_range}")
+        # Optical-depth screening: od_id == 0/False wavenumbers are dropped,
+        # so no regression is run for them (results stay NaN; curves break).
+        od_ok = None if od_id is None else _load_od_mask(od_id, len(wn))
+        pos_all = np.arange(cols_all.size)          # position in the outputs
+        pos_run = pos_all if od_ok is None else pos_all[od_ok[cols_all]]
+        if pos_run.size == 0:
+            raise ValueError("od_id screens out every wavenumber in range")
+        od_flag = (np.ones(cols_all.size) if od_ok is None
+                   else od_ok[cols_all]).astype(np.int8)
+        cols_run = cols_all[pos_run]                # file-grid columns to fit
+        c_lo, c_hi = int(cols_run[0]), int(cols_run[-1]) + 1
+        csel, wcols = cols_run - c_lo, wn[cols_run]
+        nr = cols_run.size
+
         # Inset wavenumbers -> nearest grid columns (must be inside range).
         ex_idx = []
-        for e in (ex_wn or []):
+        for e in _as_float_list(ex_wn):
             j = cols_all[np.argmin(np.abs(wn[cols_all] - e))]
             if abs(wn[j] - e) > 2 * np.median(np.diff(wn)):
                 raise ValueError(f"ex_wn={e} is outside the wavenumber range")
+            if od_ok is not None and not od_ok[j]:
+                raise ValueError(f"ex_wn={e} (nearest {wn[j]:.2f} cm^-1) is "
+                                 "screened out by od_id; choose another")
             ex_idx.append(int(j))
 
         # Groups of files that share one regression (pooled / per file).
@@ -390,72 +650,135 @@ def _run(aeri_paths, met_paths, met_var, quantity, skies, gof_metric, pool,
                   else [[i] for i in range(len(files))])
         labels = (["pooled"] if pool == "pooled"
                   else [Path(f["path"]).stem for f in files])
-
         ng, ns, nc = len(groups), len(skies), cols_all.size
+        # Row of each file inside its group's hour axis, and x per group.
+        file_group, off = {}, {}
+        gnh, X_g, SX_g = [], [], []
+        segs = [[] for _ in groups]     # (first hour, n hours) of each file
+        for gi, fis in enumerate(groups):
+            o = 0
+            for fi in fis:
+                file_group[fi], off[fi] = gi, o
+                segs[gi].append((o, files[fi]["x"].size))
+                o += files[fi]["x"].size
+            gnh.append(o)
+            X_g.append(np.concatenate([files[i]["x"] for i in fis]))
+            SX_g.append(np.concatenate([files[i]["sx"] for i in fis]))
+        for f in files:
+            f["blocks"] = _make_row_blocks(f["keep_idx"], f["inv"])
+
         slope = np.full((ng, ns, nc), np.nan)
-        slope_err, icpt, gof = slope.copy(), slope.copy(), slope.copy()
-        npts = np.full((ng, ns, nc), np.nan)
+        slope_err, icpt, gof, chi_sig = (slope.copy(), slope.copy(),
+                                         slope.copy(), slope.copy())
+        npts = slope.copy()
         points = {}              # (group, sky, column) -> x, sx, y, sy
 
-        for c0 in range(0, nc, chunk):
-            cols = cols_all[c0:c0 + chunk]
-            sl = slice(int(cols[0]), int(cols[-1]) + 1)
-            if verbose:
-                print(f"wavenumbers {wn[cols[0]]:.1f}-{wn[cols[-1]]:.1f}")
-
-            # Hourly stats for every file and sky in this chunk. Each raw
-            # chunk is loaded once per cloud_type slice, then discarded.
-            stats = {sky: [None] * len(files) for sky in skies}
+        for slice_name, sky_list in files[0]["slices"].items():
+            # ---- Stage A: hourly stats from contiguous row blocks ----------
+            YB = {(g, k): np.full((gnh[g], nr), np.nan, np.float32)
+                  for g in range(ng) for k in sky_list}
+            SB = {key: arr.copy() for key, arr in YB.items()}
             for fi, f in enumerate(files):
-                for slice_name, sky_list in f["slices"].items():
-                    d, s = _load_chunk(f, slice_name, sl)
+                gi = file_group[fi]
+                if verbose:
+                    print(f"reading {f['path']} ({slice_name}): "
+                          f"{len(f['blocks'])} blocks")
+                for i0, i1, h0, h1 in f["blocks"]:
+                    d, s = _read_rows(f, slice_name, i0, i1, c_lo, c_hi,
+                                      csel, wcols)
+                    invb = f["inv"][i0:i1] - h0
+                    Mb = sparse.csr_matrix(
+                        (np.ones(i1 - i0), (invb, np.arange(i1 - i0))),
+                        shape=(h1 - h0, i1 - i0))
                     for sky in sky_list:
-                        stats[sky][fi] = _hourly_stats(
-                            d, s, f["M"], f["inv"], f["masks"][sky],
+                        yb, sy = _hourly_stats(
+                            d, s, Mb, invb, f["masks"][sky][i0:i1],
                             min_samples_per_hour, single_sample_std)
+                        r0 = off[fi] + h0
+                        YB[(gi, sky)][r0:r0 + h1 - h0] = yb
+                        SB[(gi, sky)][r0:r0 + h1 - h0] = sy
                     del d, s
 
-            # Regressions: one per (group, sky, wavenumber).
-            for gi, fis in enumerate(groups):
-                X = np.concatenate([files[i]["x"] for i in fis])
-                SX = np.concatenate([files[i]["sx"] for i in fis])
-                for si, sky in enumerate(skies):
-                    Y = np.concatenate([stats[sky][i][0] for i in fis])
-                    SY = np.concatenate([stats[sky][i][1] for i in fis])
-                    for j, col in enumerate(cols):
-                        ok = np.isfinite(Y[:, j]) & np.isfinite(SY[:, j])
-                        ok &= SY[:, j] > 0
-                        N = int(ok.sum())
-                        k = c0 + j
-                        npts[gi, si, k] = N
-                        if N < min_points:
+            # ---- Stage B: fit `chunk` wavenumbers at a time -----------------
+            for gi in range(ng):
+                X, SX = X_g[gi], SX_g[gi]
+                for sky in sky_list:
+                    si = skies.index(sky)
+                    for c0 in range(0, nr, chunk):
+                        c1 = min(c0 + chunk, nr)
+                        Y = YB[(gi, sky)][:, c0:c1].astype(np.float64)
+                        S = SB[(gi, sky)][:, c0:c1].astype(np.float64)
+                        ok = np.isfinite(Y) & np.isfinite(S) & (S > 0)
+                        N = ok.sum(0)
+                        pp = pos_run[c0:c1]
+                        npts[gi, si, pp] = N
+                        good = N >= min_points
+                        if not good.any():
                             continue
-                        x, sx, y, sy = X[ok], SX[ok], Y[ok, j], SY[ok, j]
-                        r = _fit_odr(x, sx, y, sy, scale_errors)
-                        slope[gi, si, k], slope_err[gi, si, k] = r[0], r[1]
-                        icpt[gi, si, k] = r[2]
-                        gof[gi, si, k] = r[3] if gof_metric == "chi2_r" else r[4]
-                        if int(col) in ex_idx:          # keep inset points
-                            points[(gi, sky, int(col))] = (x, sx, y, sy)
-            del stats
+                        kw = None
+                        if pool_weighting == "equal_years" and len(segs[gi]) > 1:
+                            # Every file (year) gets the same TOTAL weight in
+                            # each wavenumber's fit: the weights of file f are
+                            # multiplied by N / (F * N_f), with N_f its valid
+                            # hours, F the number of files with data and
+                            # N = sum N_f (so the average factor is 1).
+                            kw = np.ones(ok.shape)
+                            Nf = [ok[o_:o_ + n_].sum(0) for o_, n_ in segs[gi]]
+                            Fe = np.maximum(sum((q > 0) for q in Nf), 1)
+                            with np.errstate(all="ignore"):
+                                for (o_, n_), q in zip(segs[gi], Nf):
+                                    kw[o_:o_ + n_] = np.where(
+                                        q > 0, N / (Fe * q), 0.0)[None, :]
+                        if fit_method == "york":
+                            r = _york_fit(X, SX, np.where(good[None, :], Y,
+                                                          np.nan), S,
+                                          scale_errors, kw=kw)
+                        else:                       # scipy ODR, per column
+                            r = [np.full(c1 - c0, np.nan) for _ in range(5)]
+                            for jj in np.flatnonzero(good):
+                                m_ = ok[:, jj]
+                                sc = (1.0 if kw is None
+                                      else np.sqrt(kw[m_, jj]))
+                                v = _fit_odr(X[m_], SX[m_] / sc, Y[m_, jj],
+                                             S[m_, jj] / sc, scale_errors)
+                                for q in range(5):
+                                    r[q][jj] = v[q]
+                        slope[gi, si, pp], slope_err[gi, si, pp] = r[0], r[1]
+                        icpt[gi, si, pp] = r[2]
+                        gof[gi, si, pp] = r[3] if gof_metric == "chi2_r" else r[4]
+                        with np.errstate(all="ignore"):
+                            chi_sig[gi, si, pp] = np.where(
+                                N > 2, np.sqrt(2.0 / (N - 2)), np.nan)
+                        for k, col in enumerate(cols_run[c0:c1]):
+                            if int(col) in ex_idx and good[k]:
+                                m_ = ok[:, k]            # keep inset points
+                                points[(gi, sky, int(col))] = (
+                                    X[m_], SX[m_], Y[m_, k], S[m_, k])
+            del YB, SB
 
         res = xr.Dataset(
             {"slope": (("group", "sky", "wavenumber"), slope),
              "slope_err": (("group", "sky", "wavenumber"), slope_err),
              "intercept": (("group", "sky", "wavenumber"), icpt),
              "gof": (("group", "sky", "wavenumber"), gof),
-             "n": (("group", "sky", "wavenumber"), npts)},
+             "chi2_sigma": (("group", "sky", "wavenumber"), chi_sig),
+             "n": (("group", "sky", "wavenumber"), npts),
+             "od_ok": (("wavenumber",), od_flag)},
             coords={"group": labels, "sky": skies,
                     "wavenumber": wn[cols_all]},
             attrs={"met_var": met_var, "quantity": quantity, "pool": pool,
-                   "gof_metric": gof_metric,
+                   "gof_metric": gof_metric, "fit_method": fit_method,
+                   "pool_weighting": pool_weighting,
                    "scale_errors": int(scale_errors),
                    "min_points": min_points,
                    "min_samples_per_hour": min_samples_per_hour,
                    "single_sample_std": single_sample_std,
                    "x_uncertainty": "alpha (weights 1/alpha^2)",
-                   "y_uncertainty": "sqrt(noise_hour^2 + std_hour^2)"})
-    # Also hand back the inset columns (file-grid index) and their values.
+                   "y_uncertainty": "sqrt(noise_hour^2 + std_hour^2)",
+                   "chi2_sigma": "expected std of reduced chi2 = sqrt(2/(N-2))"})
+    res.attrs["od_screened"] = int((od_flag == 0).sum())
+    res.attrs["brightness_temp"] = int(brightness_temp)
+    res.attrs["met_kelvin"] = int(met_kelvin)
     return res, points, ex_idx, [float(wn[j]) for j in ex_idx]
 
 
@@ -464,18 +787,22 @@ def _run(aeri_paths, met_paths, met_var, quantity, skies, gof_metric, pool,
 # --------------------------------------------------------------------------- #
 def fit_met_regression(aeri_paths, met_paths, met_var, sky="all",
                        quantity="difference", gof_metric="chi2_r",
-                       pool="pooled", scale_errors=True, min_points=10,
+                       pool="pooled", scale_errors=False, min_points=10,
                        min_samples_per_hour=1, single_sample_std="drop",
                        wnum_range=None, months=None,
                        met_time_offset_hours=0.0, site=None, chunk=100,
-                       verbose=False):
+                       verbose=False, od_id=None, brightness_temp=False,
+                       met_kelvin=False, fit_method="york",
+                       pool_weighting="hours"):
     """ODR of AERI radiance (difference) vs a met variable, per wavenumber.
 
     Parameters
     ----------
     aeri_paths : path or list of paths
         AERI NetCDF file(s): difference files (quantity="difference") or
-        plain radiance files (quantity="radiance").
+        plain radiance files (quantity="radiance"), or AeriPair(file1, file2)
+        objects (aeri_pairs.py) to difference two raw files, optionally in
+        brightness temperature.
     met_paths : path or [path1, path2]
         One met file (Gault or UQAM format) or two (x = file1 - file2).
     met_var : str
@@ -488,7 +815,8 @@ def fit_met_regression(aeri_paths, met_paths, met_var, sky="all",
     pool : {"pooled", "per_file"}
         One regression using all AERI files, or one per file.
     scale_errors : bool
-        Scale slope uncertainty by sqrt(reduced chi-square) (default True).
+        Multiply the slope uncertainty by sqrt(reduced chi-square). Default
+        False: the unscaled York uncertainty (Wehr & Saleska 2017).
     min_points : int
         Minimum number of hours for a regression (default 10).
     min_samples_per_hour : int
@@ -505,6 +833,30 @@ def fit_met_regression(aeri_paths, met_paths, met_var, sky="all",
         Met-file site to use (only needed if a file has several).
     chunk : int
         Wavenumbers processed at once (memory vs speed).
+    od_id : path / array / None
+        Optical-depth screening: one True/False (or 1/0) per wavenumber of
+        the AERI files' full axis (CSV path or array). Wavenumbers with
+        False/0 get no regression (slope, uncertainty, gof, n are NaN).
+    brightness_temp : bool
+        Regress brightness temperature (K) instead of radiance. Needs
+        quantity="radiance" and aeri_utils.py. Each 8-min radiance is
+        converted first (noise via brightness_temp_uncertainty), then
+        averaged hourly with the same weights/method.
+    met_kelvin : bool
+        Express MeanTemp in K (adds 273.15; no effect on a two-file
+        difference or on slopes, only on intercepts and labels).
+    fit_method : {"york", "odr"}
+        "york" (default): the York et al. exact straight-line solution
+        (corrected algorithm of Wehr & Saleska 2017), vectorised over
+        wavenumbers; "odr": scipy.odr, one wavenumber at a time (slow, kept
+        as a cross-check). `chunk` = wavenumbers fitted at once.
+    pool_weighting : {"hours", "equal_years"}
+        Only for pool="pooled" with several files. "hours" (default): every
+        hour counts according to its own uncertainties, so files with more
+        valid hours weigh more. "equal_years": the weights of each file
+        (year) are rescaled, per wavenumber, so every file has the same total
+        weight (factor N / (F * N_file)). gof and uncertainties are then
+        computed with these rescaled weights; scale_errors=True is advised.
 
     Returns
     -------
@@ -515,15 +867,46 @@ def fit_met_regression(aeri_paths, met_paths, met_var, sky="all",
                      gof_metric, pool, scale_errors, min_points,
                      min_samples_per_hour, single_sample_std, wnum_range,
                      months, met_time_offset_hours, site, chunk, None,
-                     verbose)
+                     verbose, od_id, brightness_temp, met_kelvin, fit_method,
+                     pool_weighting)
     return res
 
 
 # --------------------------------------------------------------------------- #
 # Plot helpers
 # --------------------------------------------------------------------------- #
+def _lim_tuple(lim, lo_default=None):
+    """None -> None; L -> (-L, L) (or (lo_default, L)); (lo, hi) unchanged."""
+    if lim is None:
+        return None
+    if np.isscalar(lim):
+        L = abs(float(lim))
+        return (-L, L) if lo_default is None else (lo_default, L)
+    return (float(lim[0]), float(lim[1]))
+
+
+def _masked_fit(rg, sky, slope_lim, gof_lim, gof_masks_slopes, max_gof=None):
+    """Slope, slope_err and gof for one sky with out-of-limit values -> NaN."""
+    b = rg["slope"].sel(sky=sky).values.copy()
+    be = rg["slope_err"].sel(sky=sky).values.copy()
+    g = rg["gof"].sel(sky=sky).values.copy()
+    if max_gof is not None:                  # hide poor fits entirely
+        bad = rg["gof"].sel(sky=sky).values > max_gof
+        b[bad], be[bad] = np.nan, np.nan
+    if slope_lim is not None:
+        m = (b < slope_lim[0]) | (b > slope_lim[1])
+        b[m], be[m] = np.nan, np.nan
+    if gof_lim is not None:
+        mg = (g < gof_lim[0]) | (g > gof_lim[1])
+        g[mg] = np.nan
+        if gof_masks_slopes:                # also hide the fits themselves
+            b[mg], be[mg] = np.nan, np.nan
+    return b, be, g
+
+
 def _draw_inset(ax, pts, res_g, skies, wn_idx, wn_val, uncertainties,
-                max_points, units, met_var, quantity, first):
+                max_points, units, met_var, quantity, first, met_u=None,
+                qlabel=None):
     """Sample regression at one wavenumber: points with error bars, ODR line
     and (optionally) the slope-uncertainty envelope, for every sky."""
     rng = np.random.default_rng(0)          # reproducible display subsample
@@ -557,23 +940,28 @@ def _draw_inset(ax, pts, res_g, skies, wn_idx, wn_val, uncertainties,
                             (b + be) * (xx - x0) + y0, color=c, alpha=0.2,
                             lw=0)
     ax.set_title(rf"$\nu$ = {wn_val:.1f} cm$^{{-1}}$", fontsize=8)
-    ax.set_xlabel(f"{met_var} ({MET_UNITS.get(met_var, '')})", fontsize=7)
-    ax.set_ylabel(f"{quantity} ({units})", fontsize=7)
+    mu = MET_UNITS.get(met_var, "") if met_u is None else met_u
+    ax.set_xlabel(f"{met_var} ({mu})", fontsize=7)
+    ax.set_ylabel(f"{qlabel or quantity} ({units})", fontsize=7)
     ax.tick_params(labelsize=7)
 
 
 # --------------------------------------------------------------------------- #
 # Public function 2: plot
 # --------------------------------------------------------------------------- #
-def plot_met_slopes(aeri_paths, met_paths, met_var, quantity="difference",
+def plot_met_slopes(aeri_paths, met_paths, met_var, od_id=None,
+                    quantity="difference",
                     skies=("all", "clear", "cloudy"), mismatched_sky=False,
                     uncertainties=True, gof=False, gof_metric="chi2_r",
                     n_panel=True, ex_wn=None, pool="pooled",
-                    scale_errors=True, min_points=10, min_samples_per_hour=1,
+                    scale_errors=False, min_points=10, min_samples_per_hour=1,
                     single_sample_std="drop", wnum_range=None, months=None,
                     met_time_offset_hours=0.0, site=None, chunk=100,
                     units="RU", max_inset_points=400, figsize=None, dpi=300,
-                    save_path=None, show=False, verbose=False):
+                    save_path=None, show=False, verbose=False,
+                    brightness_temp=False, met_kelvin=False, fit_method="york",
+                    slope_ylim=None, gof_ylim=None, gof_masks_slopes=False,
+                    pool_weighting="hours", max_gof=None):
     """Slope of radiance (difference) vs a met variable, vs wavenumber.
 
     Panels (top to bottom, sharing the wavenumber axis):
@@ -587,6 +975,11 @@ def plot_met_slopes(aeri_paths, met_paths, met_var, quantity="difference",
 
     Parameters (beyond those of fit_met_regression)
     ----------------------------------------------
+    od_id : path / array / None
+        Optical-depth screening: one True/False (or 1/0) per wavenumber of
+        the AERI files' full axis, as a CSV path or an array. Wavenumbers
+        with False/0 are filtered out: no regression is run for them and
+        every panel shows a gap there. ex_wn must avoid screened values.
     skies : sequence
         Skies to show (default all, clear, cloudy).
     mismatched_sky : bool
@@ -602,25 +995,56 @@ def plot_met_slopes(aeri_paths, met_paths, met_var, quantity="difference",
     pool : {"pooled", "per_file"}
         "per_file" draws one column of panels per AERI file.
     units : str
-        Radiance units for labels (default "RU").
+        Radiance units for labels (default "RU"; "K" is used automatically
+        with brightness_temp).
+    brightness_temp, met_kelvin : bool
+        Plot brightness temperature (needs quantity="radiance") and/or give
+        MeanTemp in K; see fit_met_regression.
     max_inset_points : int
         Max points drawn per sky in an inset (display only).
+    fit_method : {"york", "odr"}
+        Straight-line solver (see fit_met_regression). scale_errors defaults
+        to False here as well.
+    slope_ylim, gof_ylim : float or (lo, hi) or None
+        Mask for the plot: slope (or gof) values outside the limits are not
+        drawn (their uncertainty envelopes too) and the axis is set to the
+        limits. A single number L means (-L, L) for the slope and (0, L)
+        for gof, so values above the limit are hidden.
+    pool_weighting : {"hours", "equal_years"}
+        "equal_years" gives every file (year) the same total weight in a
+        pooled fit (see fit_met_regression).
+    max_gof : float or None
+        Do not plot the slopes (curve, envelope, connectors) of wavenumbers
+        whose gof (reduced chi-square, or RMSE if gof_metric='rmse') is above
+        this value. Works alongside slope_ylim / gof_ylim; the gof panel still
+        shows the values unless gof_ylim hides them.
+    gof_masks_slopes : bool
+        If True, wavenumbers whose gof is outside gof_ylim are also hidden in
+        the slope panel (and the connectors).
     figsize, dpi, save_path, show : usual matplotlib options.
 
     Returns
     -------
     (fig, results) : the figure and the fit Dataset from fit_met_regression.
     """
+    if brightness_temp:
+        units = "K"                  # y quantity is brightness temperature
+    is_pair = any(isinstance(p, AeriPair) for p in _as_list(aeri_paths))
+    qlabel = ("Brightness temperature" if brightness_temp else "Radiance") + (
+        " difference" if (is_pair or quantity == "difference") else "")
+    slope_lim = _lim_tuple(slope_ylim)           # mask + axis limits
+    gof_lim = _lim_tuple(gof_ylim, 0.0)
     skies = list(skies)
     if mismatched_sky and "mismatch" not in skies:
         skies.append("mismatch")
-    ex_wn = list(ex_wn) if ex_wn is not None else []
+    ex_wn = _as_float_list(ex_wn)
 
     res, points, ex_idx, ex_vals = _run(
         aeri_paths, met_paths, met_var, quantity, skies, gof_metric, pool,
         scale_errors, min_points, min_samples_per_hour, single_sample_std,
         wnum_range, months, met_time_offset_hours, site, chunk, ex_wn,
-        verbose)
+        verbose, od_id, brightness_temp, met_kelvin, fit_method,
+        pool_weighting)
     wn = res["wavenumber"].values
     ng, n_ex = res.sizes["group"], len(ex_vals)
 
@@ -637,7 +1061,7 @@ def plot_met_slopes(aeri_paths, met_paths, met_var, quantity="difference",
         figsize = (6.8 * ng + 1.0, 2.5 * sum(ratios) + 0.8)
     fig = plt.figure(figsize=figsize, dpi=dpi, layout="constrained")
     gs = fig.add_gridspec(len(rows), ng, height_ratios=ratios)
-    met_u = MET_UNITS.get(met_var, "")
+    met_u = met_unit_label(met_var, met_kelvin)
     ref = {}                                  # first-column axes for sharey
 
     for gi in range(ng):
@@ -651,24 +1075,30 @@ def plot_met_slopes(aeri_paths, met_paths, met_var, quantity="difference",
             axes[name] = ax
             ref.setdefault(name, ax)
         axs = axes["slope"]
+        bm = {}                       # masked slopes (for the connectors)
 
         for sky in skies:
             c = SKY_COLORS[sky]
-            b = rg["slope"].sel(sky=sky).values
-            be = rg["slope_err"].sel(sky=sky).values
+            b, be, gv = _masked_fit(rg, sky, slope_lim, gof_lim,
+                                    gof_masks_slopes, max_gof)
+            bm[sky] = b
             n = rg["n"].sel(sky=sky).values
             nmed = int(np.nanmedian(n)) if np.isfinite(n).any() else 0
-            lab = f"{sky} (median N = {nmed})"
+            lab = f"{sky} (N = {nmed})"
             axs.plot(wn, b, color=c, lw=1.0, label=lab)
             if uncertainties:
                 axs.fill_between(wn, b - be, b + be, color=c, alpha=0.25,
                                  lw=0)
             if "gof" in axes:
-                axes["gof"].plot(wn, rg["gof"].sel(sky=sky).values,
+                axes["gof"].plot(wn, gv,
                                  color=c, lw=0.9)
             if "n" in axes:
                 axes["n"].plot(wn, n, color=c, lw=0.9)
         axs.axhline(0, color="0.5", lw=0.6, ls=":")
+        if slope_lim is not None:
+            axs.set_ylim(*slope_lim)
+        if gof_lim is not None and "gof" in axes:
+            axes["gof"].set_ylim(*gof_lim)
         axs.set_ylabel(f"Slope ({units} / {met_u})" if met_u
                        else f"Slope ({units} / {met_var} unit)")
         axs.legend(fontsize=7, loc="best")
@@ -688,7 +1118,7 @@ def plot_met_slopes(aeri_paths, met_paths, met_var, quantity="difference",
 
         # ---- insets with connector lines ------------------------------------
         if n_ex:
-            sub = gs[0, gi].subgridspec(1, n_ex, wspace=0.45)
+            sub = gs[0, gi].subgridspec(1, n_ex, wspace=0.1)
             for k, wv in enumerate(ex_vals):
                 axi = fig.add_subplot(sub[0, k])
                 # sample points stored during the fit, keyed by file-grid col
@@ -696,13 +1126,13 @@ def plot_met_slopes(aeri_paths, met_paths, met_var, quantity="difference",
                        if (gi, sky, ex_idx[k]) in points}
                 _draw_inset(axi, pts, rg, skies, k, wv, uncertainties,
                             max_inset_points, units, met_var, quantity,
-                            first=(k == 0))
+                            first=(k == 0), met_u=met_u, qlabel=qlabel)
                 if k == 0 and pts:
                     axi.legend(fontsize=6, loc="best", markerscale=3)
                 # connectors from both lower corners to each sky's point
                 jj = int(np.argmin(np.abs(wn - wv)))
                 for sky in skies:
-                    bv = rg["slope"].sel(sky=sky).values[jj]
+                    bv = bm[sky][jj]
                     if not np.isfinite(bv):
                         continue
                     for corner in ((0, 0), (1, 0)):
@@ -712,12 +1142,66 @@ def plot_met_slopes(aeri_paths, met_paths, met_var, quantity="difference",
                             color=SKY_COLORS[sky], lw=0.6, alpha=0.7))
                     axs.plot(wn[jj], bv, "o", ms=3, color=SKY_COLORS[sky])
 
-    qname = "radiance difference" if quantity == "difference" else "radiance"
-    fig.suptitle(f"ODR slope of {qname} vs {met_var} "
-                 f"({'pooled' if pool == 'pooled' else 'per file'})",
-                 fontsize=10)
+    qname = qlabel.lower()
+    #fig.suptitle(f"ODR slope of {qname} vs {met_var} "
+    #             f"({'pooled' if pool == 'pooled' else 'per file'})",
+    #             fontsize=10)
     if save_path:
         fig.savefig(save_path, dpi=dpi, bbox_inches="tight")
     if show:
         plt.show()
     return fig, res
+
+
+def _cli(argv=None):
+    """Command line: python met_var_regressions.py aeri.nc --met-paths met.nc
+    --met-var MeanTemp --slope-ylim 0.2 --gof-ylim 0 5 -o out.png"""
+    import argparse
+    ap = argparse.ArgumentParser(description=_cli.__doc__)
+    ap.add_argument("aeri_paths", nargs="+")
+    ap.add_argument("--met-paths", nargs="+", required=True)
+    ap.add_argument("--met-var", required=True)
+    ap.add_argument("--od-id")
+    ap.add_argument("--quantity", default="difference", choices=VALID_QUANTITY)
+    ap.add_argument("--skies", nargs="+", default=["all", "clear", "cloudy"])
+    ap.add_argument("--mismatched-sky", action="store_true")
+    ap.add_argument("--no-uncertainties", action="store_true")
+    ap.add_argument("--gof", action="store_true")
+    ap.add_argument("--gof-metric", default="chi2_r", choices=VALID_GOF)
+    ap.add_argument("--ex-wn", nargs="+", type=float)
+    ap.add_argument("--pool", default="pooled", choices=VALID_POOL)
+    ap.add_argument("--pool-weighting", default="hours",
+                    choices=("hours", "equal_years"))
+    ap.add_argument("--scale-errors", action="store_true")
+    ap.add_argument("--fit-method", default="york", choices=("york", "odr"))
+    ap.add_argument("--min-points", type=int, default=10)
+    ap.add_argument("--wnum-range", nargs=2, type=float)
+    ap.add_argument("--months", nargs="+", type=int)
+    ap.add_argument("--brightness-temp", action="store_true")
+    ap.add_argument("--met-kelvin", action="store_true")
+    ap.add_argument("--slope-ylim", nargs="+", type=float, help="L or LO HI")
+    ap.add_argument("--gof-ylim", nargs="+", type=float, help="L or LO HI")
+    ap.add_argument("--gof-masks-slopes", action="store_true")
+    ap.add_argument("--max-gof", type=float, help="hide slopes with gof above")
+    ap.add_argument("--dpi", type=int, default=300)
+    ap.add_argument("-o", "--save-path")
+    a = ap.parse_args(argv)
+    lim = lambda v: None if v is None else (v[0] if len(v) == 1 else tuple(v))
+    return plot_met_slopes(
+        a.aeri_paths, a.met_paths, a.met_var, od_id=a.od_id,
+        quantity=a.quantity, skies=a.skies, mismatched_sky=a.mismatched_sky,
+        uncertainties=not a.no_uncertainties, gof=a.gof,
+        pool_weighting=a.pool_weighting,
+        gof_metric=a.gof_metric, ex_wn=a.ex_wn, pool=a.pool,
+        scale_errors=a.scale_errors, fit_method=a.fit_method,
+        min_points=a.min_points,
+        wnum_range=tuple(a.wnum_range) if a.wnum_range else None,
+        months=a.months, brightness_temp=a.brightness_temp,
+        met_kelvin=a.met_kelvin, slope_ylim=lim(a.slope_ylim),
+        gof_ylim=lim(a.gof_ylim), gof_masks_slopes=a.gof_masks_slopes,
+        max_gof=a.max_gof,
+        dpi=a.dpi, save_path=a.save_path, show=a.save_path is None)
+
+
+if __name__ == "__main__":
+    _cli()
